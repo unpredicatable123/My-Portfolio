@@ -4,7 +4,7 @@
    * The engine (lib/game/engine.js) is only downloaded when this section scrolls near.
    */
   import { onMount } from 'svelte';
-  import { gsap, scrollTo } from '../lib/scroll.js';
+  import { gsap, scrollTo, lenis } from '../lib/scroll.js';
   import { app } from '../lib/state.svelte.js';
 
   let section;
@@ -20,6 +20,9 @@
   let toast = $state('');
   let fullscreen = $state(false);
   let touch = $state(false);
+  let phone = false; // touch screen small enough that the game should take over in landscape
+  let immersive = $state(false); // full-screen landscape takeover on phones
+  let wentFullscreen = false;
   let cardTimer = 0;
   let toastTimer = 0;
   let timeTimer = 0;
@@ -56,8 +59,43 @@
     }
   }
 
+  /**
+   * Phones: the game takes over the whole screen in landscape. Android goes real fullscreen and
+   * locks the orientation; where that isn't allowed (iPhone), CSS rotates the game 90 degrees while
+   * the phone is held upright, and drops the rotation if the page itself turns landscape.
+   * Must start inside the tap (fullscreen needs a user gesture), so play() calls it first.
+   */
+  function enterImmersive() {
+    if (immersive) return;
+    immersive = true;
+    document.documentElement.classList.add('game-lock');
+    lenis?.stop();
+    const fs = frame.requestFullscreen?.({ navigationUI: 'hide' });
+    Promise.resolve(fs)
+      .then(() => {
+        wentFullscreen = !!document.fullscreenElement;
+        return screen.orientation?.lock?.('landscape');
+      })
+      .catch(() => {}); // not supported (iOS): the CSS rotation handles it
+  }
+
+  function exitImmersive() {
+    if (!immersive) return;
+    pause();
+    immersive = false;
+    wentFullscreen = false;
+    document.documentElement.classList.remove('game-lock');
+    lenis?.start();
+    try {
+      screen.orientation?.unlock?.();
+    } catch {}
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    requestAnimationFrame(() => game?.resize());
+  }
+
   async function play() {
     if (status === 'loading') return;
+    if (phone) enterImmersive();
     try {
       if (!game) {
         status = 'loading';
@@ -81,6 +119,7 @@
 
   function resume() {
     if (!game) return;
+    if (phone) enterImmersive(); // e.g. Resume after closing the full-screen game
     status = 'playing';
     app.playing = true;
     game.resize();
@@ -122,6 +161,7 @@
 
   onMount(() => {
     touch = matchMedia('(hover: none)').matches;
+    phone = matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) <= 820;
 
     // fetch the engine a little before the section is reached
     const near = new IntersectionObserver(
@@ -143,6 +183,7 @@
 
     const onFs = () => {
       fullscreen = document.fullscreenElement === frame;
+      if (immersive && wentFullscreen && !document.fullscreenElement) exitImmersive(); // back gesture
       requestAnimationFrame(() => game?.resize());
     };
     const onVis = () => document.hidden && pause();
@@ -157,7 +198,8 @@
     addEventListener('keydown', onKey);
 
     const ctx = gsap.context(() => {
-      gsap.from('.play-fade', { y: 40, autoAlpha: 0, stagger: 0.08, duration: 1.1, ease: 'expo.out', scrollTrigger: { trigger: section, start: 'top 75%' } });
+      // clearProps: a leftover transform on the game's slot would break its position: fixed takeover
+      gsap.from('.play-fade', { y: 40, autoAlpha: 0, stagger: 0.08, duration: 1.1, ease: 'expo.out', clearProps: 'transform,opacity,visibility', scrollTrigger: { trigger: section, start: 'top 75%' } });
     }, section);
 
     return () => {
@@ -172,6 +214,10 @@
       clearTimeout(toastTimer);
       game?.destroy();
       app.playing = false;
+      if (immersive) {
+        document.documentElement.classList.remove('game-lock');
+        lenis?.start();
+      }
       ctx.revert();
     };
   });
@@ -190,9 +236,11 @@
       </p>
     </div>
 
+    <!-- the slot keeps the game's space on the page while the game itself pops out full screen -->
+    <div class="slot play-fade relative">
     <div
       bind:this={frame}
-      class="game play-fade relative overflow-hidden rounded-[22px] border border-white/10 bg-coal {fullscreen ? 'is-full' : ''}"
+      class="game overflow-hidden rounded-[22px] border border-white/10 bg-coal {fullscreen ? 'is-full' : ''} {immersive ? 'immersive' : ''}"
     >
       <canvas bind:this={canvas} class="block h-full w-full outline-none" tabindex="-1" aria-label="Deploy Run game"></canvas>
 
@@ -210,9 +258,13 @@
             {#if status === 'playing'}
               <button class="chip pointer-events-auto hover:border-lime/60" onclick={pause} aria-label="Pause">❚❚</button>
             {/if}
-            <button class="chip pointer-events-auto hover:border-lime/60" onclick={toggleFullscreen} aria-label={fullscreen ? 'Exit fullscreen' : 'Fullscreen'}>
-              {fullscreen ? '⤡' : '⤢'}
-            </button>
+            {#if immersive}
+              <button class="chip pointer-events-auto hover:border-lime/60" onclick={exitImmersive} aria-label="Close game">✕</button>
+            {:else}
+              <button class="chip pointer-events-auto hover:border-lime/60" onclick={toggleFullscreen} aria-label={fullscreen ? 'Exit fullscreen' : 'Fullscreen'}>
+                {fullscreen ? '⤡' : '⤢'}
+              </button>
+            {/if}
           </div>
         </div>
       {/if}
@@ -248,7 +300,7 @@
                 {status === 'loading' ? 'Loading…' : '▶ Start'}
               </button>
               <p class="mono mt-5 text-[11.5px] leading-relaxed text-mist">
-                {#if touch}Use the on-screen buttons to move and jump.{:else}← → / A D to move · Space / ↑ to jump · Esc to pause{/if}
+                {#if touch}Opens full screen in landscape: turn your phone sideways and use the on-screen buttons.{:else}← → / A D to move · Space / ↑ to jump · Esc to pause{/if}
               </p>
             </div>
           {:else if status === 'paused'}
@@ -257,6 +309,7 @@
               <div class="flex flex-wrap justify-center gap-3">
                 <button class="start" onclick={resume}>▶ Resume</button>
                 <button class="ghost" onclick={play}>↻ Restart</button>
+                {#if immersive}<button class="ghost" onclick={exitImmersive}>✕ Exit</button>{/if}
               </div>
             </div>
           {:else if status === 'won'}
@@ -273,6 +326,7 @@
                 <button
                   class="start"
                   onclick={() => {
+                    exitImmersive();
                     if (document.fullscreenElement) document.exitFullscreen();
                     scrollTo('#contact');
                   }}>Let's work together →</button
@@ -301,6 +355,7 @@
         </div>
       {/if}
     </div>
+    </div>
 
     <p class="play-fade mono mt-4 text-[11px] text-mist/60">
       Original game built for this site: canvas, a tiny physics engine and the same AI-generated sprites as my character.
@@ -309,23 +364,56 @@
 </section>
 
 <style>
-  .game {
+  .slot {
     aspect-ratio: 16 / 9;
     max-height: 80svh;
     width: 100%;
-    touch-action: none;
-    user-select: none;
   }
   @media (max-width: 767px) {
-    .game {
+    .slot {
       aspect-ratio: 4 / 5;
       max-height: 72svh;
     }
   }
+  .game {
+    position: absolute;
+    inset: 0;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
   .game.is-full {
-    aspect-ratio: auto;
-    max-height: none;
     border-radius: 0;
+  }
+  /* phones: the game covers the whole screen... */
+  .game.immersive {
+    position: fixed;
+    inset: auto;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    z-index: 1000;
+    border: 0;
+    border-radius: 0;
+  }
+  /* ...and while the phone is held upright it's rotated 90 degrees, so it plays in landscape */
+  @media (orientation: portrait) {
+    .game.immersive {
+      left: 100vw;
+      width: 100vh;
+      width: 100dvh;
+      height: 100vw;
+      transform: rotate(90deg);
+      transform-origin: top left;
+    }
+  }
+  :global(html.game-lock),
+  :global(html.game-lock body) {
+    overflow: hidden;
+    overscroll-behavior: none;
   }
   .overlay {
     background: radial-gradient(ellipse at center, rgba(9, 9, 10, 0.55), rgba(9, 9, 10, 0.88));

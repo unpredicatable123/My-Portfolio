@@ -170,7 +170,9 @@ class Game {
 
   /** Match the canvas buffer to its CSS size (crisp on high-DPI screens). */
   resize() {
-    const r = this.canvas.getBoundingClientRect();
+    // layout size, not getBoundingClientRect: on phones the game can be CSS-rotated into
+    // landscape, and the bounding box of a rotated element has width and height swapped
+    const r = { width: this.canvas.clientWidth, height: this.canvas.clientHeight };
     const dpr = Math.min(2, devicePixelRatio || 1);
     this.canvas.width = Math.max(1, Math.round(r.width * dpr));
     this.canvas.height = Math.max(1, Math.round(r.height * dpr));
